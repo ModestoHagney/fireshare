@@ -67,6 +67,10 @@ def _snapshot(info):
 def _use_gpu(encoder):
     if encoder == 'cpu':
         return False
+    if util.gpu_vendor() == 'intel':
+        # Renders encode on the GPU through NVENC only; on Intel they would fail there
+        # before falling back, so they go straight to the CPU.
+        return False
     if encoder == 'gpu':
         return True
     return bool(current_app.config.get('TRANSCODE_GPU', False))

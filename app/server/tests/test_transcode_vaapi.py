@@ -37,6 +37,19 @@ class EncoderChoiceTest(unittest.TestCase):
         self.assertEqual(self.candidates(' Intel '), ['H.264 VA-API', 'H.264 CPU', 'AV1 CPU'])
 
 
+class EditorRenderTest(unittest.TestCase):
+    def test_intel_renders_on_the_cpu(self):
+        from fireshare.api import editor
+        with mock.patch.dict(os.environ, {'TRANSCODE_GPU_VENDOR': 'intel'}):
+            self.assertFalse(editor._use_gpu('gpu'))
+            self.assertFalse(editor._use_gpu('auto'))
+
+    def test_nvidia_can_still_render_on_the_gpu(self):
+        from fireshare.api import editor
+        with mock.patch.dict(os.environ, {}, clear=True):
+            self.assertTrue(editor._use_gpu('gpu'))
+
+
 class VaapiCommandTest(unittest.TestCase):
     def setUp(self):
         with mock.patch.dict(os.environ, {'TRANSCODE_GPU_VENDOR': 'intel'}):
