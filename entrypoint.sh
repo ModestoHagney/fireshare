@@ -33,6 +33,20 @@ useradd appuser 2>/dev/null || true
 groupmod -o -g "$PGID" appuser
 usermod  -o -u "$PUID" appuser
 
+# Intel/AMD GPUs (VA-API): gosu drops the groups docker's group_add gives the container,
+# so appuser joins the group that owns each passed-in render node itself.
+for node in /dev/dri/renderD*; do
+    [ -e "$node" ] || continue
+    gpu_gid=$(stat -c '%g' "$node")
+    [ "$gpu_gid" = 0 ] && continue
+    gpu_group=$(getent group "$gpu_gid" | cut -d: -f1)
+    if [ -z "$gpu_group" ]; then
+        gpu_group="gpu$gpu_gid"
+        groupadd -g "$gpu_gid" "$gpu_group"
+    fi
+    usermod -aG "$gpu_group" appuser
+done
+
 chown_fail=0
 if ! chown -R appuser:appuser "$DATA_DIRECTORY" 2>/dev/null; then
     warn "Could not chown data directory ($DATA_DIRECTORY) to $PUID:$PGID"

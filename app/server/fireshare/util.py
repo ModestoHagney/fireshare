@@ -1162,6 +1162,16 @@ def diagnose_nvenc_setup():
     
     return diagnostics
 
+GPU_VENDORS = ('nvidia', 'intel')
+# The render node VA-API encodes on. Hosts with one Intel GPU have it here.
+VAAPI_DEVICE = '/dev/dri/renderD128'
+
+
+def gpu_vendor():
+    """Which GPU TRANSCODE_GPU uses: 'nvidia' (NVENC, the default) or 'intel' (VA-API)."""
+    return (os.getenv('TRANSCODE_GPU_VENDOR') or 'nvidia').strip().lower()
+
+
 def check_nvenc_available(encoder=None):
     """
     Check if NVENC (NVIDIA GPU encoding) is available.
@@ -1499,6 +1509,10 @@ def create_sdr_video(video_path, out_path, operator, use_gpu=False, encoder_pref
     input_args, vf = tonemap_filter(operator, assume_pq)
     # The encoders want even dimensions; a source with an odd edge loses one line.
     vf += ',scale=trunc(iw/2)*2:trunc(ih/2)*2'
+    if gpu_vendor() == 'intel':
+        # VA-API's upload device would clash with the tone map's own (Vulkan), so the SDR
+        # copy is encoded on the CPU.
+        use_gpu = False
     return transcode_video_quality(
         video_path, out_path, None, use_gpu, None, encoder_preference, data_path=data_path,
         video_filter=vf, input_args=input_args, output_args=_SDR_OUTPUT_ARGS, label=f'SDR ({operator})',
@@ -1622,6 +1636,36 @@ def _get_encoder_candidates(use_gpu=False, encoder_preference='auto'):
         'audio_bitrate': '96k',
         'extra_args': ['-preset', 'p4', '-cq:v', '30']
     }
+    # Intel (and AMD) GPUs through VA-API. The GPU decodes what it can (hw_decode_args);
+    # ffmpeg decodes the rest on the CPU by itself (H.264 High 10 on Intel, say), and
+    # hw_upload sends those frames up, as 8-bit 4:2:0 (nv12), while passing GPU frames
+    # through. Scaling makes 10-bit sources 8-bit on the GPU.
+    h264_vaapi = {
+        'name': 'H.264 VA-API',
+        'video_codec': 'h264_vaapi',
+        'audio_codec': 'aac',
+        'audio_bitrate': '128k',
+        # -qp ignores -maxrate, so under a ceiling QVBR holds the quality target instead
+        # (with the ceiling as -b:v, which it needs). -qp stays for sizes with no ceiling.
+        # Quality 33 on an Arc A310 came close to libx264's CRF 21 in size and SSIM; 23
+        # made quiet footage over three times the size.
+        'extra_args': ['-qp', '23'],
+        'capped_args': ['-rc_mode', 'QVBR', '-global_quality', '33'],
+        'cap_bitrate': True,
+        'input_args': ['-init_hw_device', f'vaapi=va:{VAAPI_DEVICE}', '-filter_hw_device', 'va'],
+        'hw_decode_args': ['-hwaccel', 'vaapi', '-hwaccel_device', 'va', '-hwaccel_output_format', 'vaapi'],
+        'hw_upload': 'format=nv12|vaapi,hwupload',
+        # ffmpeg 6.1's scale_vaapi pool runs out ~15 frames before the end without the extra frames.
+        'hw_scale': 'scale_vaapi=w=-2:h={height}:format=nv12:extra_hw_frames=16',
+    }
+
+    if use_gpu and gpu_vendor() == 'intel':
+        # VA-API is H.264 only for now; AV1 stays on the CPU.
+        if encoder_preference == 'h264':
+            return [h264_vaapi, h264_cpu]
+        if encoder_preference == 'av1':
+            return [av1_cpu]
+        return [h264_vaapi, h264_cpu, av1_cpu]
 
     if encoder_preference == 'h264':
         if use_gpu:
@@ -1830,6 +1874,13 @@ TRANSCODE_BITRATE_CAPS = {
     480:  (('2500k', '5M'),  ('4M', '8M')),
 }
 
+def _hw_decode_args(encoder, input_decoder=None, video_filter=None):
+    """The encoder's GPU decode options, unless a CPU filter (crop, tone map) runs first or
+    a software decoder is forced."""
+    if video_filter or input_decoder:
+        return []
+    return encoder.get('hw_decode_args', [])
+
 def _build_transcode_command(video_path, out_path, height, encoder, input_decoder=None, framerate=None,
                              video_filter=None, input_args=None, output_args=None):
     """Build an ffmpeg command for transcoding with the given encoder.
@@ -1841,6 +1892,8 @@ def _build_transcode_command(video_path, out_path, height, encoder, input_decode
     cmd = ['ffmpeg', '-v', 'warning', '-stats', '-y']
     if input_args:
         cmd.extend(input_args)
+    cmd.extend(encoder.get('input_args', []))
+    cmd.extend(_hw_decode_args(encoder, input_decoder, video_filter))
     if input_decoder:
         cmd.extend(['-c:v', input_decoder])
     cmd.append('-i')
@@ -1854,16 +1907,32 @@ def _transcode_output_args(height, encoder, framerate=None, video_filter=None, o
     """The options for one transcode output, from its encoder up to its file name."""
     cmd = ['-c:v', encoder['video_codec']]
 
-    if 'extra_args' in encoder:
-        cmd.extend(encoder['extra_args'])
-
-    if encoder.get('cap_bitrate') and height in TRANSCODE_BITRATE_CAPS:
+    capped = encoder.get('cap_bitrate') and height in TRANSCODE_BITRATE_CAPS
+    if capped:
         # 31 so that 29.97 fps, and 30 fps recordings a little variable, count as 30
         high_fps = framerate is None or framerate > 31
         maxrate, bufsize = TRANSCODE_BITRATE_CAPS[height][1 if high_fps else 0]
+
+    # An encoder with capped_args needs its own rate control to honour a ceiling, and a
+    # target bitrate (-b:v) to go with it; extra_args apply when no ceiling does.
+    if capped and 'capped_args' in encoder:
+        cmd.extend(encoder['capped_args'] + ['-b:v', maxrate])
+    elif 'extra_args' in encoder:
+        cmd.extend(encoder['extra_args'])
+
+    if capped:
         cmd.extend(['-maxrate', maxrate, '-bufsize', bufsize])
     
-    cmd.extend(['-vf', video_filter or f'scale=-2:{height}'])
+    # An encoder with hw_upload takes frames in GPU memory, so they are uploaded at the end
+    # of a given chain, or uploaded first and scaled on the GPU.
+    upload = encoder.get('hw_upload')
+    if video_filter:
+        vf = f'{video_filter},{upload}' if upload else video_filter
+    elif upload:
+        vf = f"{upload},{encoder['hw_scale'].format(height=height)}"
+    else:
+        vf = f'scale=-2:{height}'
+    cmd.extend(['-vf', vf])
     if output_args:
         cmd.extend(output_args)
     if encoder.get('pix_fmt'):
@@ -2006,7 +2075,14 @@ def transcode_video_quality(video_path, out_path, height, use_gpu=False, timeout
     
     # No cached encoder - need to detect a working encoder
     # Check if GPU is requested but NVENC is not available in ffmpeg
-    if use_gpu and not check_nvenc_available():
+    if use_gpu and gpu_vendor() == 'intel':
+        if not check_nvenc_available('h264_vaapi'):
+            logger.warning("GPU transcoding requested but this ffmpeg has no h264_vaapi encoder; "
+                           "will fall back to CPU")
+        elif not os.path.exists(VAAPI_DEVICE):
+            logger.warning(f"GPU transcoding requested but {VAAPI_DEVICE} is missing. Pass the GPU into "
+                           "the container (devices: /dev/dri:/dev/dri); will fall back to CPU")
+    elif use_gpu and not check_nvenc_available():
         logger.warning("GPU transcoding requested but NVENC not available in ffmpeg")
         
         # Run diagnostics to help user understand the issue
@@ -2264,7 +2340,7 @@ def _transcode_in_one_pass(video_path, targets, use_gpu, encoder_preference, dat
     mode = 'gpu' if use_gpu else 'cpu'
     encoder = _working_encoder_cache[mode]
     if encoder is None:
-        if use_gpu and not check_nvenc_available():
+        if use_gpu and not check_nvenc_available('h264_vaapi' if gpu_vendor() == 'intel' else None):
             return None  # the per-height path says why, and finds what does work
         encoder = _get_encoder_candidates(use_gpu, encoder_preference)[0]
     if encoder['name'] in _one_pass_refused:
@@ -2296,6 +2372,8 @@ def _transcode_in_one_pass(video_path, targets, use_gpu, encoder_preference, dat
 
     remove_tmp_files()
     cmd = ['ffmpeg', '-v', 'warning', '-stats', '-y']
+    cmd.extend(encoder.get('input_args', []))
+    cmd.extend(_hw_decode_args(encoder, preferred_decoder))
     if preferred_decoder:
         cmd.extend(['-c:v', preferred_decoder])
     cmd.extend(['-i', str(video_path)])

@@ -6,6 +6,7 @@ The original file is never modified. Transcodes are additional versions served a
 
 - [Enabling transcoding](#enabling-transcoding)
 - [GPU transcoding (NVIDIA)](#gpu-transcoding-nvidia)
+- [GPU transcoding (Intel)](#gpu-transcoding-intel)
 - [Transcode qualities](#transcode-qualities)
 - [Automatic transcoding default](#automatic-transcoding-default)
 - [Encoder selection](#encoder-selection)
@@ -18,7 +19,7 @@ Transcoding is off by default. To enable it, set the following environment varia
 
 ```
 ENABLE_TRANSCODING=true
-TRANSCODE_GPU=true   # optional, NVIDIA only
+TRANSCODE_GPU=true   # optional, NVIDIA, or Intel with TRANSCODE_GPU_VENDOR=intel
 ```
 
 CPU transcoding works out of the box. See [EnvironmentVariables.md](./EnvironmentVariables.md) for every transcoding variable.
@@ -50,6 +51,21 @@ The image ships with `NVIDIA_DRIVER_CAPABILITIES=compute,utility,video`, which i
    ```
    `NVIDIA_DRIVER_CAPABILITIES` is optional on current images, which already default to `compute,utility,video`. It is required on older images, and harmless to keep.
 3. Add `--gpus=all` to "Extra Parameters".
+
+## GPU transcoding (Intel)
+
+Intel GPUs encode H.264 through VA-API. AV1, HDR to SDR copies and live transcoding stay on NVIDIA or the CPU. The GPU also decodes any source it supports; the rest are decoded on the CPU.
+
+```yaml
+    devices:
+      - /dev/dri:/dev/dri
+    environment:
+      - ENABLE_TRANSCODING=true
+      - TRANSCODE_GPU=true
+      - TRANSCODE_GPU_VENDOR=intel
+```
+
+Fireshare joins the GPU's group on start, so no `group_add` is needed. Check the GPU from inside the container with `vainfo`.
 
 ## Transcode qualities
 

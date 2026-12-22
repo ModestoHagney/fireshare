@@ -295,6 +295,11 @@ def create_app(init_schedule=False, cli=False):
         False if os.getenv('FIRESHARE_LITE', '').lower() in ('true', '1', 'yes')
         else os.getenv('TRANSCODE_GPU', '').lower() in ('true', '1', 'yes')
     )
+    from .util import GPU_VENDORS, gpu_vendor
+    app.config['TRANSCODE_GPU_VENDOR'] = gpu_vendor()
+    if app.config['TRANSCODE_GPU_VENDOR'] not in GPU_VENDORS:
+        logger.error(f"FATAL: TRANSCODE_GPU_VENDOR must be one of {', '.join(GPU_VENDORS)}")
+        sys.exit(1)
     app.config['SERVE_GAME_ASSETS_NGINX'] = os.getenv('ENVIRONMENT', '') == 'production'
     app.config['TRANSCODE_TIMEOUT'] = int(os.getenv('TRANSCODE_TIMEOUT', '7200'))  # Default: 2 hours
     # The transcode qualities this server may make (see transcode_qualities.py). Unset

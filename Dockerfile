@@ -71,6 +71,7 @@ RUN apt-get update --error-on=any && apt-get install -y --no-install-recommends 
     glslang-dev \
     spirv-tools \
     liblcms2-dev \
+    libva-dev \
     python3 \
     python3-pip \
     ninja-build \
@@ -108,12 +109,12 @@ RUN git clone --depth 1 --branch n12.1.14.0 https://github.com/FFmpeg/nv-codec-h
     ldconfig
 
 # Download and extract FFmpeg
-RUN wget -q https://ffmpeg.org/releases/ffmpeg-6.1.tar.xz && \
-    tar -xf ffmpeg-6.1.tar.xz
+RUN wget -q https://ffmpeg.org/releases/ffmpeg-6.1.2.tar.xz && \
+    tar -xf ffmpeg-6.1.2.tar.xz
 
 # Configure FFmpeg with NVENC and all necessary encoders. libzimg provides zscale, which
 # the HDR -> SDR tone map needs to get frames into linear light.
-RUN cd ffmpeg-6.1 && \
+RUN cd ffmpeg-6.1.2 && \
     PKG_CONFIG_PATH=/usr/local/lib/pkgconfig:/usr/local/share/pkgconfig ./configure \
         --prefix=/usr/local \
         --enable-gpl \
@@ -135,11 +136,12 @@ RUN cd ffmpeg-6.1 && \
         --enable-libzimg \
         --enable-libplacebo \
         --enable-vulkan \
+        --enable-vaapi \
         --disable-debug \
         --disable-doc
 
 # Build and install FFmpeg
-RUN cd ffmpeg-6.1 && \
+RUN cd ffmpeg-6.1.2 && \
     make -j$(nproc) && \
     make install && \
     ldconfig
@@ -147,7 +149,8 @@ RUN cd ffmpeg-6.1 && \
 # Verify FFmpeg was built correctly, with the tone map filters
 RUN ffmpeg -version && \
     ffmpeg -hide_banner -filters | grep -E ' (zscale|tonemap|libplacebo)[ ]' && \
-    ffmpeg -hide_banner -encoders 2>/dev/null | grep -E "(nvenc|264|265|vpx|aom|svt)" | head -20
+    ffmpeg -hide_banner -encoders | grep -q ' h264_vaapi ' && \
+    ffmpeg -hide_banner -encoders 2>/dev/null | grep -E "(nvenc|vaapi|264|265|vpx|aom|svt)" | head -20
 
 # Python build stage — compiles Python 3.14 from source; works on all architectures
 FROM ubuntu:22.04 AS python-source
@@ -206,6 +209,22 @@ RUN DEBIAN_FRONTEND=noninteractive apt-get update && \
     libzimg2 \
     liblcms2-2 libvulkan1 mesa-vulkan-drivers \
     libglvnd0 libegl1 libx11-6 libxext6 \
+    wget gpg \
+    && rm -rf /var/lib/apt/lists/*
+
+# Intel GPU (VA-API) driver from Intel's own repository: jammy's 22.3 fails to start on
+# Arc (DG2). ffmpeg is built against jammy's libva-dev and runs with this newer libva2.
+# The repository is amd64 only; arm64 gets jammy's libva, which ffmpeg needs to start.
+RUN if [ "$(dpkg --print-architecture)" = amd64 ]; then \
+        wget -qO- https://repositories.intel.com/gpu/intel-graphics.key | gpg --dearmor -o /usr/share/keyrings/intel-graphics.gpg && \
+        echo "deb [arch=amd64 signed-by=/usr/share/keyrings/intel-graphics.gpg] https://repositories.intel.com/gpu/ubuntu jammy unified" \
+            > /etc/apt/sources.list.d/intel-gpu-jammy.list && \
+        VA_PACKAGES="intel-media-va-driver-non-free libva2 libva-drm2 vainfo"; \
+    else \
+        VA_PACKAGES="libva2 libva-drm2"; \
+    fi && \
+    DEBIAN_FRONTEND=noninteractive apt-get update && \
+    DEBIAN_FRONTEND=noninteractive apt-get install --no-install-recommends -y $VA_PACKAGES \
     && rm -rf /var/lib/apt/lists/*
 
 COPY --from=python-source /opt/python3.14 /opt/python3.14
